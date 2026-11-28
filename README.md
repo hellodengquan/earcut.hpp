@@ -53,6 +53,33 @@ template <> struct nth<1, IntPoint> { static auto get(const IntPoint& p) { retur
 
 The polygon and ring containers are just as flexible: any type that meets the [Container](https://en.cppreference.com/w/cpp/named_req/Container) requirements (`size()`, `empty()`, `operator[]`) works in place of `std::vector`.
 
+### Edge provenance (optional)
+
+Triangulating a polygon with holes produces edges that sit on the input outline *and* edges the triangulation invents (ear-cut diagonals, the bridge into each hole, copies of the two sides of the bridge slit). If you need to draw only the outline the caller submitted — e.g. a mesh editor stroking the art's outer and inner contours — you can ask where each output side came from:
+
+```cpp
+// Triangulate and classify in one call. `triangles.edges` is parallel to `triangles.indices`:
+// three entries per triangle, so entry 3*t + k describes the directed side from
+// indices[3*t + k] to indices[3*t + (k + 1) % 3].
+auto triangles = mapbox::earcutWithEdges<N>(polygon);
+
+for (std::size_t i = 0; i < triangles.indices.size(); ++i) {
+    const mapbox::EdgeSource& side = triangles.edges[i];
+    if (side.isInternal()) continue;           // diagonal / hole bridge: not part of the outline
+    // side.ring: 0 = outer ring, 1.. = holes in input order
+    // side.edge: first covered input edge (edge e joins ring[e] to ring[(e + 1) % ringSize])
+    // side.span: how many consecutive input edges this side covers (>= 1)
+    // side.reversed: the triangle side runs against the input ring order
+    const std::size_t next = i - i % 3 + (i + 1) % 3;
+    drawOutlineSegment(triangles.indices[i], triangles.indices[next]);
+}
+
+// Or classify an index array you already have (e.g. after refine()), in a single cheap pass:
+std::vector<mapbox::EdgeSource> edges = mapbox::triangleEdgeSources(polygon, indices);
+```
+
+A side's origin is decided by **input vertex identity** — a vertex is identified by its ring and its position in that ring, never by its coordinates — so separate faces or rings that happen to share coordinates never borrow each other's edges. Earcut collapses collinear and coincident input vertices, so one output side can cover a whole straight run of a contour; `span > 1` reports exactly that, and drawing the side still draws every covered input edge. Non-contour sides (`isInternal()`) have `ring == EdgeSource::none`. Classification is purely geometric over the returned index array, so it costs a fraction of the triangulation and works equally on `refine()` output (which only flips interior edges).
+
 ### Refinement (optional Delaunay post-pass)
 
 If triangle quality matters, `mapbox::refine` is an opt-in post-pass that legalizes every interior edge in place with Delaunay flips, converging toward the constrained Delaunay triangulation while preserving the polygon boundary and holes. It keeps the same number of triangles and the same index format, but usually removes many skinny triangles and reduces total triangle edge length. Being a post-process, it doesn't affect the speed of normal `earcut` calls unless you explicitly call it.

@@ -22,7 +22,177 @@ struct nth {
 
 } // namespace util
 
+// Provenance of one side of one output triangle. An array of these is reported parallel to a
+// triangle index array: entry 3*t + k describes the directed side from indices[3*t + k] to
+// indices[3*t + (k + 1) % 3].
+//
+// A side is either part of one of the input rings (a contour side) or an internal connection
+// created by the triangulation (an ear-cut diagonal, a hole bridge, or a copy of one of the slit
+// pairs). Contour sides name the input ring and the input edge(s) they cover. The classification
+// is by input vertex identity — a vertex is identified by its ring and its position in that ring —
+// so rings/polygons that merely share coordinates never borrow each other's edges.
+struct EdgeSource {
+    enum : uint32_t { none = static_cast<uint32_t>(-1) };
+
+    // Input ring this side lies on: 0 is the outer ring, 1.. are the holes in input order.
+    // `none` marks an internal connection; internal sides have span == 0.
+    uint32_t ring = none;
+
+    // For a contour side: the first input ring edge it covers, in input ring order. Input edge e
+    // joins ring[e] to ring[(e + 1) % ringSize].
+    uint32_t edge = 0;
+
+    // For a contour side: how many consecutive input ring edges it covers, starting at `edge`.
+    // Earcut collapses collinear and coincident input vertices, so one mesh side can cover a whole
+    // straight stretch of a contour; every covered input edge lies on the side, so drawing the
+    // side draws that stretch. span is always >= 1 for a contour side.
+    uint32_t span = 0;
+
+    // For a contour side: true when the directed triangle side runs against the input ring order,
+    // i.e. it goes from the end of the covered stretch back to its start.
+    bool reversed = false;
+
+    // True for a side that lies on an input ring and can be drawn as the art's outline.
+    bool isContour() const { return ring != none; }
+    // True for a side introduced by the triangulation (diagonal / hole bridge / slit side).
+    bool isInternal() const { return ring == none; }
+};
+
 namespace detail {
+
+// Whether vertex w lies on the segment u-v: on the line through u and v and inside the closed
+// bounding box of the two endpoints (so w is reached by walking u -> v without doubling back).
+// Earcut's own merge test is an exact `area == 0` between the three surviving nodes, but here the
+// line is recomputed between the outer endpoints, which can pick up round-off, so use the standard
+// relative orientation test: reject only when the cross product exceeds a tiny fraction of its own
+// magnitude (scale-invariant, so large/small coordinates behave alike). Exact integer input is
+// unaffected — its cross product dwarfs the bound.
+template <typename Point>
+bool pointOnSegment(const Point& u, const Point& v, const Point& w) {
+    using namespace mapbox::util;
+    const double ux = static_cast<double>(nth<0, Point>::get(u));
+    const double uy = static_cast<double>(nth<1, Point>::get(u));
+    const double vx = static_cast<double>(nth<0, Point>::get(v));
+    const double vy = static_cast<double>(nth<1, Point>::get(v));
+    const double wx = static_cast<double>(nth<0, Point>::get(w));
+    const double wy = static_cast<double>(nth<1, Point>::get(w));
+
+    const double ax = vx - ux, ay = vy - uy;
+    const double bx = wx - ux, by = wy - uy;
+
+    const double cross = ax * by - ay * bx;
+    const double scale = std::abs(ax * by) + std::abs(ay * bx);
+    if (std::abs(cross) > 1e-12 * scale) return false;
+
+    return wx >= std::min(ux, vx) && wx <= std::max(ux, vx) && wy >= std::min(uy, vy) && wy <= std::max(uy, vy);
+}
+
+// Map a triangle index array to per-side provenance (see EdgeSource). Contour sides are recognized
+// by input vertex identity: both endpoints must be vertices of the same input ring, and the ring
+// stretch between them must be a single straight run — exactly the kind of run earcut's filterPoints
+// collapses into one linked-list edge. Indices outside the input vertex range, sides joining
+// different rings, and same-ring sides that don't trace to a straight run are internal connections.
+//
+// The check is purely geometric on the returned index array, so it also classifies a refined
+// (edge-flipped) mesh: refine only flips interior edges, so contour sides keep their provenance.
+template <typename N, typename Polygon>
+std::vector<EdgeSource> classifyEdges(const Polygon& points, const std::vector<N>& indices) {
+    std::vector<EdgeSource> sources(indices.size());
+    if (indices.empty() || points.empty()) return sources;
+
+    using Point = typename std::decay<decltype(points[0][0])>::type;
+
+    const std::size_t numRings = static_cast<std::size_t>(points.size());
+    std::vector<std::size_t> offsets(numRings + 1, 0);
+    for (std::size_t r = 0; r < numRings; ++r) offsets[r + 1] = offsets[r] + static_cast<std::size_t>(points[r].size());
+    const std::size_t numVertices = offsets[numRings];
+
+    // flattened vertex index -> (input ring, position in that ring)
+    std::vector<uint32_t> ringOf(numVertices);
+    std::vector<uint32_t> posOf(numVertices);
+    for (std::size_t r = 0; r < numRings; ++r) {
+        const std::size_t len = static_cast<std::size_t>(points[r].size());
+        for (std::size_t j = 0; j < len; ++j) {
+            ringOf[offsets[r] + j] = static_cast<uint32_t>(r);
+            posOf[offsets[r] + j] = static_cast<uint32_t>(j);
+        }
+    }
+
+    // Whether the ring stretch from `start` through `steps` edges is a single straight run: every
+    // skipped vertex lies on the segment between the stretch's endpoints. steps == 1 is a plain edge.
+    auto stretchIsStraight = [&](const auto& ring, std::size_t start, std::size_t steps) {
+        const std::size_t n = static_cast<std::size_t>(ring.size());
+        const auto& head = ring[start % n];
+        const auto& tail = ring[(start + steps) % n];
+        for (std::size_t k = 1; k < steps; ++k) {
+            if (!pointOnSegment<Point>(head, tail, ring[(start + k) % n])) return false;
+        }
+        return true;
+    };
+
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        const std::size_t triangle = i - i % 3;
+        const std::size_t next = triangle + (i + 1) % 3;
+
+        const std::size_t a = static_cast<std::size_t>(indices[i]);
+        const std::size_t b = static_cast<std::size_t>(indices[next]);
+        if (a >= numVertices || b >= numVertices) continue; // not an input vertex: internal
+        const std::size_t ring = ringOf[a];
+        if (ring != ringOf[b]) continue; // joins two rings (hole bridge / slit side): internal
+
+        const auto& ringPoints = points[ring];
+        const std::size_t n = static_cast<std::size_t>(ringPoints.size());
+        if (n < 3) continue;
+
+        const std::size_t pa = posOf[a];
+        const std::size_t pb = posOf[b];
+        if (pa == pb) continue; // same input vertex, degenerate side
+
+        // In ring order the stretch runs pa -> ... -> pb (forward) or pb -> ... -> pa (backward);
+        // the two lengths sum to n. Check the shorter first so a plain edge costs one comparison.
+        std::size_t forward = (pb + n - pa) % n;
+        std::size_t backward = (pa + n - pb) % n;
+        const bool forwardFirst = forward <= backward;
+        bool shortStraight = stretchIsStraight(ringPoints, forwardFirst ? pa : pb, forwardFirst ? forward : backward);
+
+        EdgeSource source;
+        source.ring = static_cast<uint32_t>(ring);
+        if (shortStraight) {
+            // the shorter stretch is straight; that decides the reading unless the two directions
+            // are equally long (a degenerate ring), which for a valid ring cannot be ambiguous
+            if (forwardFirst) {
+                source.edge = static_cast<uint32_t>(pa);
+                source.span = static_cast<uint32_t>(forward);
+                source.reversed = false;
+            } else {
+                source.edge = static_cast<uint32_t>(pb);
+                source.span = static_cast<uint32_t>(backward);
+                source.reversed = true;
+            }
+            sources[i] = source;
+            continue;
+        }
+
+        // shorter stretch isn't straight: the longer one can still be straight (a merged run that
+        // wraps past the end of the shorter reading)
+        const bool longStraight =
+            stretchIsStraight(ringPoints, forwardFirst ? pb : pa, forwardFirst ? backward : forward);
+        if (!longStraight) continue; // internal diagonal
+
+        if (forwardFirst) {
+            source.edge = static_cast<uint32_t>(pb);
+            source.span = static_cast<uint32_t>(backward);
+            source.reversed = true;
+        } else {
+            source.edge = static_cast<uint32_t>(pa);
+            source.span = static_cast<uint32_t>(forward);
+            source.reversed = false;
+        }
+        sources[i] = source;
+    }
+
+    return sources;
+}
 
 template <typename N = uint32_t>
 class Earcut {
@@ -1017,6 +1187,42 @@ std::vector<N> earcut(const Polygon& poly) {
     mapbox::detail::Earcut<N> earcut;
     earcut(poly);
     return std::move(earcut.indices);
+}
+
+// Per-side provenance for an existing triangle index array (see EdgeSource). `indices` is normally
+// an earcut() result for `poly`, but any index array whose triangles address the flattened input
+// vertices works (e.g. refine() output). The returned vector is parallel to `indices`: three
+// entries per triangle, so entry 3*t + k describes the directed side from indices[3*t + k] to
+// indices[3*t + (k + 1) % 3]. Internal sides (ear-cut diagonals, hole bridges, slit copies) report
+// isInternal(); contour sides carry the input ring and the ring edge(s) they cover, letting a caller
+// draw exactly the submitted outlines.
+//
+// A triangle side may cover several input ring edges at once: earcut's filterPoints collapses
+// collinear and coincident input vertices, so the side spans the whole straight run (span > 1).
+// Drawing the side therefore draws every covered input edge. Sides whose endpoints both belong to
+// the same input ring but which are not a straight ring run (self-intersection repairs, splits)
+// are reported as internal connections; none of the triangles ever introduce new vertices.
+template <typename N, typename Polygon>
+std::vector<EdgeSource> triangleEdgeSources(const Polygon& poly, const std::vector<N>& indices) {
+    return mapbox::detail::classifyEdges(poly, indices);
+}
+
+// Triangulation output that also carries each side's provenance (see EdgeSource). `edges` is
+// parallel to `indices`: three entries per triangle, entry 3*t + k for the side
+// indices[3*t + k] -> indices[3*t + (k + 1) % 3].
+template <typename N = uint32_t>
+struct EdgeTriangulation {
+    std::vector<N> indices;
+    std::vector<EdgeSource> edges;
+};
+
+// Triangulate like earcut() and additionally report each output side's provenance.
+template <typename N = uint32_t, typename Polygon>
+EdgeTriangulation<N> earcutWithEdges(const Polygon& poly) {
+    EdgeTriangulation<N> result;
+    result.indices = earcut<N>(poly);
+    result.edges = mapbox::detail::classifyEdges(poly, result.indices);
+    return result;
 }
 
 namespace detail {
