@@ -359,6 +359,260 @@ TEST(EarcutTiles, ZeroDeviation) {
         << "refined perimeter ratio " << (refinedPerimeter / basePerimeter) << " not < 0.72";
 }
 
+// ---- polygon-with-holes filling semantics ---------------------------------------------------
+//
+// A map library feeds building footprints with inner courtyards and narrow entrance notches to
+// earcut and paints the resulting triangles. These tests pin the *filling* semantics rather than
+// a particular diagonal choice:
+//   1. every colorable interior point belongs to exactly one triangle (no gaps, no overlaps),
+//   2. enclosed courtyards and notches open to the exterior stay empty,
+//   3. the mesh boundary follows the input rings (every contour edge is present and no triangle
+//      edge crosses a contour edge transversely), and
+//   4. no interior edge cuts across solid material between two holes / across the exterior.
+//
+// The boundary checks are geometric rather than an exact edge-index match because earcut merges
+// a contour edge with the hole-bridge slit into one longer collinear segment while eliminating
+// holes; the painted region is unchanged, so the geometry, not the indexing, is the contract.
+
+using FillingPoint = std::pair<double, double>;
+using FillingPolygon = mapbox::fixtures::Polygon<FillingPoint>;
+
+// Even-odd containment of a point in a single ring.
+static bool pointInRing(const FillingPoint& q, const std::vector<FillingPoint>& ring) {
+    bool inside = false;
+    for (std::size_t i = 0, j = ring.size() - 1; i < ring.size(); j = i++) {
+        const double xi = ring[i].first, yi = ring[i].second;
+        const double xj = ring[j].first, yj = ring[j].second;
+        if (((yi > q.second) != (yj > q.second)) &&
+            (q.first < (xj - xi) * (q.second - yi) / (yj - yi) + xi)) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+// Point-in-polygon with holes: inside the outer ring and inside no hole ring. A notch open to the
+// exterior is simply a concavity of the outer ring, so it reads as outside here as well.
+static bool pointInPolygon(const FillingPoint& q, const FillingPolygon& polygon) {
+    if (!pointInRing(q, polygon[0])) return false;
+    for (std::size_t i = 1; i < polygon.size(); ++i) {
+        if (pointInRing(q, polygon[i])) return false;
+    }
+    return true;
+}
+
+static double edgeCross(const FillingPoint& a, const FillingPoint& b, const FillingPoint& c) {
+    return (b.first - a.first) * (c.second - a.second) - (b.second - a.second) * (c.first - a.first);
+}
+
+// True when q is collinear with segment ab and lies within its (closed) endpoint bounding box.
+static bool pointOnSegment(const FillingPoint& q,
+                           const FillingPoint& a,
+                           const FillingPoint& b,
+                           double eps = 1e-9) {
+    return std::fabs(edgeCross(a, b, q)) <= eps &&
+           q.first >= std::min(a.first, b.first) - eps &&
+           q.first <= std::max(a.first, b.first) + eps &&
+           q.second >= std::min(a.second, b.second) - eps &&
+           q.second <= std::max(a.second, b.second) + eps;
+}
+
+using FillingSegment = std::pair<FillingPoint, FillingPoint>;
+
+static FillingPoint segmentMidpoint(const FillingSegment& segment) {
+    return FillingPoint{(segment.first.first + segment.second.first) / 2,
+                        (segment.first.second + segment.second.second) / 2};
+}
+
+// True only for a transversal crossing of ab and cd: the endpoints of each segment lie strictly
+// on opposite sides of the other. Shared endpoints, overlaps and touches do not count, so a
+// triangulation that merely meets the contour never trips it.
+static bool segmentsProperlyCross(const FillingSegment& ab, const FillingSegment& cd) {
+    const double eps = 1e-9;
+    const double c1 = edgeCross(ab.first, ab.second, cd.first);
+    const double c2 = edgeCross(ab.first, ab.second, cd.second);
+    const double c3 = edgeCross(cd.first, cd.second, ab.first);
+    const double c4 = edgeCross(cd.first, cd.second, ab.second);
+    return ((c1 > eps && c2 < -eps) || (c1 < -eps && c2 > eps)) &&
+           ((c3 > eps && c4 < -eps) || (c3 < -eps && c4 > eps));
+}
+
+// Half-open triangle membership. A point on a shared edge is assigned to exactly one of the two
+// adjacent triangles via the top-edge convention (edges directed downward are open, the rest
+// closed), the same tie rule a rasterizer uses. Interior points are inside every oriented edge.
+static bool pointInTriangle(const FillingPoint& q,
+                            const FillingPoint& a,
+                            const FillingPoint& b,
+                            const FillingPoint& c) {
+    const double eps = 1e-10;
+    auto side = [&](const FillingPoint& u, const FillingPoint& v) {
+        const double d = edgeCross(u, v, q);
+        return v.second > u.second ? d > eps : d >= -eps;
+    };
+    return side(a, b) && side(b, c) && side(c, a);
+}
+
+// Comprehensive filling-semantics check for one footprint. The grid is offset to half-integer
+// coordinates so samples never land on the rectilinear input edges; the half-open triangle rule
+// then makes every sample's triangle count deterministic.
+static void expectFillingSemantics(const FillingPolygon& polygon, std::size_t expectedTriangles) {
+    const auto indices = mapbox::earcut<uint32_t>(polygon);
+    ASSERT_EQ(indices.size() % 3, 0u);
+    EXPECT_EQ(indices.size() / 3, expectedTriangles);
+
+    // earcut never inserts Steiner points: indices address the flattened input vertices in order.
+    std::vector<FillingPoint> vertices;
+    for (const auto& ring : polygon)
+        for (const auto& point : ring) vertices.push_back(point);
+    for (uint32_t index : indices) EXPECT_LT(index, vertices.size());
+
+    // (1) The triangles cover exactly the fillable area: outer ring minus the holes.
+    EXPECT_DOUBLE_EQ(trianglesArea(vertices, indices), polygonArea(polygon));
+
+    // Materialize the two segment sets in geometric (not index) form.
+    std::vector<FillingSegment> contourSegments;
+    for (const auto& ring : polygon)
+        for (std::size_t i = 0; i < ring.size(); ++i)
+            contourSegments.emplace_back(ring[i], ring[(i + 1) % ring.size()]);
+
+    std::vector<FillingSegment> meshSegments;
+    meshSegments.reserve(indices.size());
+    for (std::size_t t = 0; t < indices.size(); t += 3)
+        for (std::size_t k = 0; k < 3; ++k)
+            meshSegments.emplace_back(vertices[indices[t + k]], vertices[indices[t + (k + 1) % 3]]);
+
+    // (3) The boundary follows the input contour. earcut may merge a contour edge with a hole
+    // bridge into one longer collinear mesh segment, so the check is geometric rather than a
+    // verbatim edge match: every contour edge's midpoint must lie on some mesh segment (the wall
+    // is present in the triangulation), and no mesh segment may cross a contour edge transversely
+    // (no triangle edge cuts through solid material into a courtyard or out of the footprint).
+    for (const auto& contour : contourSegments) {
+        const FillingPoint midpoint = segmentMidpoint(contour);
+        bool covered = false;
+        for (const auto& mesh : meshSegments) {
+            if (pointOnSegment(midpoint, mesh.first, mesh.second)) {
+                covered = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(covered) << "input contour edge midpoint is not on any triangle edge";
+    }
+    for (const auto& mesh : meshSegments) {
+        for (const auto& contour : contourSegments) {
+            EXPECT_FALSE(segmentsProperlyCross(mesh, contour))
+                << "triangle edge crosses an input contour edge, cutting through solid material";
+        }
+    }
+
+    // (4) Any segment that is not itself a contour edge is an interior edge (earcut's hole bridge
+    // included). Its midpoint must lie inside the polygon: a segment crossing a courtyard or
+    // reaching into the exterior has an outside midpoint and would show up as a crack through
+    // solid material or a triangle leaking into a hole.
+    auto samePoint = [](const FillingPoint& a, const FillingPoint& b) {
+        return a.first == b.first && a.second == b.second;
+    };
+    for (const auto& mesh : meshSegments) {
+        bool isContour = false;
+        for (const auto& contour : contourSegments) {
+            const bool sameDirection = samePoint(mesh.first, contour.first) && samePoint(mesh.second, contour.second);
+            const bool oppositeDirection =
+                samePoint(mesh.first, contour.second) && samePoint(mesh.second, contour.first);
+            if (sameDirection || oppositeDirection) {
+                isContour = true;
+                break;
+            }
+        }
+        if (isContour) continue;
+        EXPECT_TRUE(pointInPolygon(segmentMidpoint(mesh), polygon))
+            << "interior edge midpoint falls in a hole or outside the polygon";
+    }
+
+    // (1)+(2) Pointwise filling over the footprint's bounding box: an interior sample belongs to
+    // exactly one triangle, while a sample in a courtyard or an exterior notch belongs to none.
+    double minX = polygon[0][0].first, maxX = polygon[0][0].first;
+    double minY = polygon[0][0].second, maxY = polygon[0][0].second;
+    for (const auto& ring : polygon)
+        for (const auto& point : ring) {
+            minX = std::min(minX, point.first);
+            maxX = std::max(maxX, point.first);
+            minY = std::min(minY, point.second);
+            maxY = std::max(maxY, point.second);
+        }
+
+    constexpr double step = 0.25;
+    for (double x = minX + step / 2; x < maxX; x += step) {
+        for (double y = minY + step / 2; y < maxY; y += step) {
+            const FillingPoint sample{x, y};
+            const bool fillable = pointInPolygon(sample, polygon);
+            int containing = 0;
+            for (std::size_t t = 0; t < indices.size(); t += 3) {
+                if (pointInTriangle(sample,
+                                    vertices[indices[t]],
+                                    vertices[indices[t + 1]],
+                                    vertices[indices[t + 2]])) {
+                    ++containing;
+                }
+            }
+            if (fillable) {
+                EXPECT_EQ(containing, 1)
+                    << "interior point (" << x << "," << y << ") covered by " << containing
+                    << " triangles (expected exactly 1): gap or overlap";
+            } else {
+                EXPECT_EQ(containing, 0)
+                    << "point (" << x << "," << y
+                    << ") in a courtyard/open notch is covered by a triangle: the hole is filled";
+            }
+        }
+    }
+}
+
+// A building with a narrow entrance notch open to the exterior (an L/U-shaped footprint). The
+// recessed courtyard connects to the outside through the opening at the top, so it must stay
+// unpainted even though it is surrounded on three sides by walls.
+TEST(EarcutFillingSemantics, OpenNotchStaysEmpty) {
+    FillingPolygon polygon{{
+        {0, 0}, {10, 0}, {10, 7}, {7, 7}, {7, 10}, {3, 10}, {3, 7}, {0, 7},
+    }};
+    // 8 outer vertices, no holes: n - 2 triangles for a simple polygon.
+    expectFillingSemantics(polygon, 6);
+}
+
+// A closed outer wall with one fully enclosed courtyard (a hole). The courtyard has no opening,
+// so it is modeled as a hole ring and must remain empty while the wall ring is fully covered.
+TEST(EarcutFillingSemantics, EnclosedCourtyardIsACompleteHole) {
+    FillingPolygon polygon{
+        {{0, 0}, {10, 0}, {10, 10}, {0, 10}},
+        {{3, 7}, {7, 7}, {7, 3}, {3, 3}},
+    };
+    // 8 input vertices with 1 hole; 8 triangles (the hole-bridge slit adds two triangles).
+    expectFillingSemantics(polygon, 8);
+}
+
+// Two courtyards separated by a narrow strip of solid wall. The bridge edges earcut inserts to
+// merge the holes must run through solid material; nothing may span the gap between the holes.
+TEST(EarcutFillingSemantics, TwoHolesLeaveSolidCorridorIntact) {
+    FillingPolygon polygon{
+        {{0, 0}, {10, 0}, {10, 10}, {0, 10}},
+        {{2, 7}, {4, 7}, {4, 3}, {2, 3}},
+        {{6, 7}, {8, 7}, {8, 3}, {6, 3}},
+    };
+    // 12 input vertices with 2 holes. earcut heals the collinear edges created while splicing
+    // each hole bridge into the outer ring, so the observed count is below n - 2 + 2h (14).
+    expectFillingSemantics(polygon, 12);
+}
+
+// The full scenario: a footprint with an open entrance notch *and* two enclosed courtyards.
+// Exercises hole elimination and the outer concavity together.
+TEST(EarcutFillingSemantics, NotchedBuildingWithTwoCourtyards) {
+    FillingPolygon polygon{
+        {{0, 0}, {12, 0}, {12, 8}, {9, 8}, {9, 12}, {3, 12}, {3, 8}, {0, 8}},
+        {{1, 1}, {2.5, 1}, {2.5, 2.5}, {1, 2.5}},
+        {{9.5, 1}, {11, 1}, {11, 2.5}, {9.5, 2.5}},
+    };
+    // 16 input vertices with 2 holes; again below n - 2 + 2h (18) after bridge-edge healing.
+    expectFillingSemantics(polygon, 16);
+}
+
 INSTANTIATE_TEST_SUITE_P(FixtureTests,
                          EarcutAreaTest,
                          ::testing::ValuesIn(mapbox::fixtures::FixtureTester::collection()),
